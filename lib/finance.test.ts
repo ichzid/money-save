@@ -137,7 +137,7 @@ describe.skipIf(!testDatabaseUrl)("siklus hidup rekening", () => {
 });
 
 describe.skipIf(!testDatabaseUrl)("keuangan pribadi", () => {
-  it("memeriksa username pemilik untuk akses dan menyalin template per periode", async () => {
+  it("memeriksa akses pemilik dan mewarisi rencana dari periode terakhir setelah periode pertama", async () => {
     await expect(finance.getFinance("")).rejects.toThrow(finance.FinanceError);
     await expect(finance.createAccount("lain", {
       name: "Akun lain", type: "cash", openingBalance: 0, isSavings: false,
@@ -147,8 +147,14 @@ describe.skipIf(!testDatabaseUrl)("keuangan pribadi", () => {
     expect(template).toHaveLength(9);
     expect(template.reduce((sum, row) => sum + row.amount, 0)).toBe(4_355_000);
     const first = await finance.createPeriod(owner, { date: "2024-02-27", amount: 6_000_000, accountId: main });
-    const firstAllocation = (await finance.getFinance(owner)).periods[0].allocations[0];
-    await finance.updateAllocation(owner, firstAllocation.id, 1_300_000);
+    const { allocations: firstAllocations } = (await finance.getFinance(owner)).periods[0];
+    expect(firstAllocations.map(({ name, amount }) => ({ name, amount })))
+      .toEqual(template.map(({ name, amount }) => ({ name, amount })));
+    const [firstAllocation] = firstAllocations;
+    await finance.updateAllocation(owner, firstAllocation.id, firstAllocation.name, 1_300_000);
+    await finance.saveTransaction(owner, {
+      type: "OUT", date: "2024-02-29", amount: 100, fromAccountId: main, allocationId: firstAllocation.id,
+    });
     await finance.updateTemplate(owner, template[0].id, template[0].name, 1_250_000);
     const familyTemplate = template.find((row) => row.name === "Kirim orang tua")!;
     await expect(finance.updateTemplate(owner, familyTemplate.id, "   ", familyTemplate.amount))
@@ -160,15 +166,47 @@ describe.skipIf(!testDatabaseUrl)("keuangan pribadi", () => {
     const snapshot = await finance.getFinance(owner);
     expect(snapshot.currentPeriodId).toBe(second);
     expect(snapshot.periods[0]).toMatchObject({ id: second, endDate: null, targetAmount: 1_000_000 });
-    expect(snapshot.periods[0].allocations[0].amount).toBe(1_250_000);
+    const [secondAllocation] = snapshot.periods[0].allocations;
+    expect(secondAllocation).toMatchObject({ name: firstAllocation.name, amount: 1_300_000, used: 0 });
+    expect(secondAllocation.id).not.toBe(firstAllocation.id);
     expect(snapshot.periods[1]).toMatchObject({
       id: first, endDate: "2024-02-29", targetAmount: 750_000, unallocated: 795_000,
     });
-    expect(snapshot.periods[1].allocations[0].amount).toBe(1_300_000);
+    expect(snapshot.periods[1].allocations[0]).toMatchObject({ amount: 1_300_000, used: 100 });
     expect(snapshot.template).toContainEqual({ ...familyTemplate, name: "Kirim orang tua" });
     expect(snapshot.periods[0].allocations.map((row) => row.name)).toContain("Kirim orang tua");
     expect(snapshot.periods[1].allocations.map((row) => row.name)).toContain("Kirim orang tua");
-    expect(snapshot.accounts[0].balance).toBe(12_500_000);
+    expect(snapshot.accounts[0].balance).toBe(12_499_900);
+
+    await expect(finance.updateAllocation(owner, secondAllocation.id, "   ", 0)).rejects.toThrow("Nama alokasi wajib diisi.");
+    await finance.updateAllocation(owner, secondAllocation.id, "  Belanja bulanan  ", 0);
+    await finance.updateAllocation(owner, firstAllocation.id, "Belanja lama", 1_400_000);
+    await finance.createAllocation(owner, second, "  Dana liburan  ", 250_000);
+    const third = await finance.createPeriod(owner, { date: "2024-04-01", amount: 6_500_000, accountId: main });
+    const { periods } = await finance.getFinance(owner);
+    expect(periods[0]).toMatchObject({ id: third, targetAmount: 0 });
+    expect(periods.map((period) => period.allocations[0].amount)).toEqual([0, 0, 1_400_000]);
+    expect(periods.map((period) => period.allocations[0].name)).toEqual(["Belanja bulanan", "Belanja bulanan", "Belanja lama"]);
+    expect(periods[2].allocations[0].used).toBe(100);
+    const vacation = { name: "Dana liburan", amount: 250_000, used: 0 };
+    expect(periods[1].allocations.at(-1)).toMatchObject(vacation);
+    expect(periods[0].allocations.at(-1)).toMatchObject(vacation);
+    expect(periods[2].allocations).toHaveLength(firstAllocations.length);
+  });
+
+  it("hanya menghapus alokasi dengan terpakai nol", async () => {
+    const main = await account("Bank");
+    const date = "2025-01-25";
+    await finance.createPeriod(owner, { date, amount: 5_000_000, accountId: main });
+    const [period] = (await finance.getFinance(owner)).periods;
+    const [used, unused] = period.allocations;
+    await finance.saveTransaction(owner, { type: "OUT", date, amount: 1, fromAccountId: main, allocationId: used.id });
+    await expect(finance.deleteAllocation(owner, used.id)).rejects.toThrow("sudah terpakai");
+    await finance.deleteAllocation(owner, unused.id);
+    const [updated] = (await finance.getFinance(owner)).periods;
+    expect(updated.allocations.find((row) => row.id === used.id)?.used).toBe(1);
+    expect(updated.allocations.some((row) => row.id === unused.id)).toBe(false);
+    expect(updated.allocationTotal).toBe(period.allocationTotal - unused.amount);
   });
 
   it("menghitung saldo, penggunaan alokasi, arus tabungan, dan selisih rekonsiliasi", async () => {
@@ -180,7 +218,7 @@ describe.skipIf(!testDatabaseUrl)("keuangan pribadi", () => {
     });
     const periodId = await finance.createPeriod(owner, { date: "2025-01-25", amount: 5_000_000, accountId: main });
     const gold = (await finance.getFinance(owner)).periods[0].allocations.find((row) => row.name === "Cicilan emas")!;
-    await finance.updateAllocation(owner, gold.id, 200);
+    await finance.updateAllocation(owner, gold.id, gold.name, 200);
     const date = "2025-01-25";
     const transfer = (fromAccountId: number, toAccountId: number, amount: number) =>
       finance.saveTransaction(owner, { type: "TRANSFER", date, amount, fromAccountId, toAccountId });

@@ -45,7 +45,7 @@ export async function createOwner(username: string, password: string): Promise<v
   if (rowCount === 0) throw new Error("Akun pemilik sudah ada.");
 }
 
-export async function openSession(username: string, password: string): Promise<string | null> {
+async function verifyOwner(username: string, password: string) {
   const name = username.trim();
   if (!name || name.length > 128 || Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES) {
     return null;
@@ -61,8 +61,23 @@ export async function openSession(username: string, password: string): Promise<s
   if (!encoded) return null;
   const actual = derivePassword(password, Buffer.from(encoded[1], "hex"));
   const matches = timingSafeEqual(actual, Buffer.from(encoded[2], "hex"));
-  if (!matches || owner.username !== name) return null;
+  return matches && owner.username === name ? owner : null;
+}
 
+export async function updateUsername(current: string, password: string, name: string): Promise<boolean> {
+  const owner = await verifyOwner(current, password);
+  if (!owner) return false;
+  const database = await db();
+  const { rowCount } = await database.query(
+    "UPDATE users SET username = $1 WHERE id = 1 AND username = $2 AND password_hash = $3",
+    [name, current, owner.password_hash],
+  );
+  return rowCount === 1;
+}
+
+export async function openSession(username: string, password: string): Promise<string | null> {
+  if (!(await verifyOwner(username, password))) return null;
+  const database = await db();
   const token = randomBytes(32).toString("base64url");
   const now = Date.now();
   await database.query("DELETE FROM sessions WHERE expires_at <= $1", [now]);

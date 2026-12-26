@@ -19,12 +19,18 @@ export type AccountInput = {
   isSavings: boolean;
 };
 
-export type PeriodInput = { date: string; amount: number; accountId: number };
+export type PeriodInput = {
+  date: string;
+  amount: number;
+  accountId: number;
+  allocations?: { name: string; amount: number }[];
+};
 
 export type TransactionInput = {
   id?: number;
   type: TransactionType;
   date: string;
+  time?: string;
   amount: number;
   description?: string;
   fromAccountId?: number | null;
@@ -59,6 +65,7 @@ export type Transaction = {
   id: number;
   type: TransactionType;
   date: string;
+  time: string | null;
   amount: number;
   description: string;
   fromAccountId: number | null;
@@ -246,8 +253,10 @@ export async function createPeriod(owner: string, input: PeriodInput): Promise<n
   checkRupiah(input.amount, 1, "Gaji harus berupa bilangan bulat rupiah di atas nol.");
   return atomic(database, async (client) => {
     await checkActiveAccount(client, input.accountId);
-    const { rows: [lastPeriod] } = await client.query<{ date: string | null }>("SELECT MAX(start_date) AS date FROM finance_periods");
-    if (typeof lastPeriod?.date === "string" && input.date <= lastPeriod.date) {
+    const { rows: [lastPeriod] } = await client.query<{ id: number; start_date: string; target_mode: TargetMode }>(`
+      SELECT id, start_date, target_mode FROM finance_periods ORDER BY start_date DESC LIMIT 1
+    `);
+    if (lastPeriod && input.date <= lastPeriod.start_date) {
       throw new FinanceError("Tanggal gaji harus setelah awal periode terakhir.");
     }
     if ((await client.query(`
@@ -260,12 +269,25 @@ export async function createPeriod(owner: string, input: PeriodInput): Promise<n
       VALUES ('IN', $1, $2, 'Gaji', $3) RETURNING id
     `, [input.date, input.amount, input.accountId]);
     const { rows: [{ id }] } = await client.query<{ id: number }>(`
-      INSERT INTO finance_periods (start_date, salary_transaction_id) VALUES ($1, $2) RETURNING id
-    `, [input.date, salaryId]);
-    await client.query(`
-      INSERT INTO finance_allocations (period_id, name, amount)
-      SELECT $1, name, amount FROM finance_template ORDER BY id
-    `, [id]);
+      INSERT INTO finance_periods (start_date, salary_transaction_id, target_mode) VALUES ($1, $2, $3) RETURNING id
+    `, [input.date, salaryId, lastPeriod?.target_mode ?? "amount"]);
+    if (input.allocations !== undefined) {
+      const names = input.allocations.map(({ name, amount }) => validateAllocation(name, amount));
+      await client.query(`
+        INSERT INTO finance_allocations (period_id, name, amount)
+        SELECT $1, name, amount FROM unnest($2::text[], $3::bigint[]) AS draft(name, amount)
+      `, [id, names, input.allocations.map(item => item.amount)]);
+    } else if (lastPeriod) {
+      await client.query(`
+        INSERT INTO finance_allocations (period_id, name, amount)
+        SELECT $1, name, amount FROM finance_allocations WHERE period_id = $2 ORDER BY id
+      `, [id, lastPeriod.id]);
+    } else {
+      await client.query(`
+        INSERT INTO finance_allocations (period_id, name, amount)
+        SELECT $1, name, amount FROM finance_template ORDER BY id
+      `, [id]);
+    }
     return id;
   });
 }
@@ -289,16 +311,17 @@ export async function setTarget(owner: string, id: number, mode: TargetMode, val
   });
 }
 
-function validateTemplate(name: string, amount: number): string {
+function validateAllocation(name: string, amount: number): string {
   const trimmedName = name.trim();
   if (!trimmedName) throw new FinanceError("Nama alokasi wajib diisi.");
+  if (trimmedName.length > 30) throw new FinanceError("Nama alokasi maksimal 30 karakter.");
   checkRupiah(amount, 0, "Nominal alokasi harus berupa bilangan bulat rupiah nonnegatif.");
   return trimmedName;
 }
 
 export async function createTemplate(owner: string, name: string, amount: number): Promise<void> {
   const database = await ownerDb(owner);
-  const trimmedName = validateTemplate(name, amount);
+  const trimmedName = validateAllocation(name, amount);
   await atomic(database, async (client) => {
     await client.query("INSERT INTO finance_template (name, amount) VALUES ($1, $2)", [trimmedName, amount]);
   });
@@ -307,7 +330,7 @@ export async function createTemplate(owner: string, name: string, amount: number
 export async function updateTemplate(owner: string, id: number, name: string, amount: number): Promise<void> {
   const database = await ownerDb(owner);
   checkId(id, "Alokasi template tidak ditemukan.");
-  const trimmedName = validateTemplate(name, amount);
+  const trimmedName = validateAllocation(name, amount);
   await atomic(database, async (client) => {
     const { rowCount } = await client.query("UPDATE finance_template SET name = $1, amount = $2 WHERE id = $3",
       [trimmedName, amount, id]);
@@ -324,13 +347,39 @@ export async function deleteTemplate(owner: string, id: number): Promise<void> {
   });
 }
 
-export async function updateAllocation(owner: string, id: number, amount: number): Promise<void> {
+export async function createAllocation(owner: string, periodId: number, name: string, amount: number): Promise<void> {
+  const database = await ownerDb(owner);
+  checkId(periodId, "Periode tidak ditemukan.");
+  const trimmedName = validateAllocation(name, amount);
+  await atomic(database, async (client) => {
+    const { rowCount } = await client.query(`
+      INSERT INTO finance_allocations (period_id, name, amount)
+      SELECT id, $2, $3 FROM finance_periods WHERE id = $1
+    `, [periodId, trimmedName, amount]);
+    if (!rowCount) throw new FinanceError("Periode tidak ditemukan.");
+  });
+}
+
+export async function updateAllocation(owner: string, id: number, name: string, amount: number): Promise<void> {
   const database = await ownerDb(owner);
   checkId(id, "Alokasi periode tidak ditemukan.");
-  checkRupiah(amount, 0, "Nominal alokasi harus berupa bilangan bulat rupiah nonnegatif.");
+  const trimmedName = validateAllocation(name, amount);
   await atomic(database, async (client) => {
-    const { rowCount } = await client.query("UPDATE finance_allocations SET amount = $1 WHERE id = $2", [amount, id]);
+    const { rowCount } = await client.query("UPDATE finance_allocations SET name = $1, amount = $2 WHERE id = $3",
+      [trimmedName, amount, id]);
     if (!rowCount) throw new FinanceError("Alokasi periode tidak ditemukan.");
+  });
+}
+
+export async function deleteAllocation(owner: string, id: number): Promise<void> {
+  const database = await ownerDb(owner);
+  checkId(id, "Alokasi periode tidak ditemukan.");
+  await atomic(database, async (client) => {
+    const { rowCount } = await client.query(`
+      DELETE FROM finance_allocations WHERE id = $1
+        AND NOT EXISTS (SELECT 1 FROM finance_transactions WHERE allocation_id = $1)
+    `, [id]);
+    if (!rowCount) throw new FinanceError("Alokasi sudah terpakai atau tidak ditemukan.");
   });
 }
 
@@ -354,7 +403,8 @@ export async function saveTransaction(owner: string, input: TransactionInput): P
   const database = await ownerDb(owner);
   checkDate(input.date);
   checkRupiah(input.amount, 1, "Nominal transaksi harus berupa bilangan bulat rupiah di atas nol.");
-  const { id, type, date, amount, adminFeeAmount } = input;
+  const { id, type, date, time, amount, adminFeeAmount } = input;
+  if (time !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new FinanceError("Jam transaksi tidak valid.");
   if (adminFeeAmount != null) checkRupiah(adminFeeAmount, 1, "Nominal biaya admin harus berupa bilangan bulat rupiah di atas nol.");
   if (type !== "IN" && type !== "OUT" && type !== "TRANSFER") {
     throw new FinanceError("Jenis transaksi tidak valid.");
@@ -385,25 +435,26 @@ export async function saveTransaction(owner: string, input: TransactionInput): P
     if (id !== undefined) {
       await client.query(`
         UPDATE finance_transactions
-        SET type = $1, date = $2, amount = $3, description = $4, from_account_id = $5, to_account_id = $6, allocation_id = $7
-        WHERE id = $8
-      `, [type, date, amount, description, from, to, allocationId, id]);
+        SET type = $1, date = $2, amount = $3, description = $4,
+            from_account_id = $5, to_account_id = $6, allocation_id = $7, transaction_time = $8
+        WHERE id = $9
+      `, [type, date, amount, description, from, to, allocationId, time, id]);
       transactionId = id;
     } else {
       const { rows: [transaction] } = await client.query<{ id: number }>(`
-        INSERT INTO finance_transactions (type, date, amount, description, from_account_id, to_account_id, allocation_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id
-      `, [type, date, amount, description, from, to, allocationId]);
+        INSERT INTO finance_transactions (type, date, amount, description, from_account_id, to_account_id, allocation_id, transaction_time)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id
+      `, [type, date, amount, description, from, to, allocationId, time]);
       transactionId = transaction.id;
     }
     if (adminFeeAmount != null) {
       const feeDescription = `Biaya admin dari transaksi #${transactionId}${description ? ` — ${description}` : ""}`;
       await client.query(`
-        INSERT INTO finance_transactions (type, date, amount, description, from_account_id, admin_for_id)
-        VALUES ('OUT', $1, $2, $3, $4, $5)
+        INSERT INTO finance_transactions (type, date, amount, description, from_account_id, admin_for_id, transaction_time)
+        VALUES ('OUT', $1, $2, $3, $4, $5, $6)
         ON CONFLICT(admin_for_id) DO UPDATE SET date = excluded.date, amount = excluded.amount,
-          description = excluded.description, from_account_id = excluded.from_account_id
-      `, [date, adminFeeAmount, feeDescription, from ?? to, transactionId]);
+          description = excluded.description, from_account_id = excluded.from_account_id, transaction_time = excluded.transaction_time
+      `, [date, adminFeeAmount, feeDescription, from ?? to, transactionId, time]);
     } else if (id !== undefined) {
       await client.query("DELETE FROM finance_transactions WHERE admin_for_id = $1", [transactionId]);
     }
@@ -473,10 +524,10 @@ export async function getFinance(owner: string): Promise<FinanceSnapshot> {
     }
 
     const { rows: transactionRows } = await client.query<Omit<Transaction, "periodId" | "isSalary">>(`
-      SELECT id, type, date, amount, description, from_account_id AS "fromAccountId",
+      SELECT id, type, date, to_char(transaction_time, 'HH24:MI') AS "time", amount, description, from_account_id AS "fromAccountId",
              to_account_id AS "toAccountId", allocation_id AS "allocationId", admin_for_id AS "adminForId",
              (SELECT fee.amount FROM finance_transactions fee WHERE fee.admin_for_id = t.id) AS "adminFeeAmount"
-      FROM finance_transactions t ORDER BY date DESC, id DESC
+      FROM finance_transactions t ORDER BY date DESC, transaction_time DESC NULLS LAST, id DESC
     `);
     let periodIndex = 0;
     const transactions = transactionRows.map((transaction): Transaction => {

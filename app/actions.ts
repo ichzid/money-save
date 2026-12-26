@@ -3,13 +3,16 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireUser, signIn, signOut } from "../lib/auth";
+import { updateUsername } from "../lib/auth-store";
 import {
   FinanceError,
   archiveAccount,
   createAccount,
+  createAllocation,
   createPeriod,
   createTemplate,
   deleteAccount,
+  deleteAllocation,
   deleteTemplate,
   deleteTransaction,
   reconcile,
@@ -71,6 +74,23 @@ export async function loginAction(_state: FormState, form: FormData): Promise<Fo
   redirect("/");
 }
 
+export async function updateUsernameAction(_state: FormState, form: FormData): Promise<FormState> {
+  const user = await requireUser();
+  const name = text(form, "username").trim();
+  const password = text(form, "password");
+  if (!name || name.length > 128) return { error: "Nama pengguna harus berisi 1–128 karakter." };
+  if (!password) return { error: "Masukkan kata sandi saat ini." };
+  try {
+    if (!(await updateUsername(user, password, name))) {
+      return { error: "Nama pengguna belum diubah. Periksa kata sandi Anda." };
+    }
+  } catch {
+    return { error: "Nama pengguna belum bisa disimpan. Coba lagi nanti." };
+  }
+  revalidatePath("/");
+  return { success: "Nama pengguna berhasil disimpan." };
+}
+
 export async function logoutAction(): Promise<void> {
   await requireUser();
   await signOut();
@@ -114,7 +134,18 @@ export async function createPeriodAction(_state: FormState, form: FormData): Pro
   const user = await requireUser();
   let id: number;
   try {
+    const names = form.getAll("allocationName");
+    const amounts = form.getAll("allocationAmount");
+    if (names.length !== number(form, "allocationCount") || names.length !== amounts.length) {
+      return { error: "Daftar alokasi tidak lengkap. Muat ulang halaman." };
+    }
+    const allocations = names.map((name, index) => {
+      const amount = amounts[index];
+      if (typeof name !== "string" || typeof amount !== "string" || !amount.trim()) throw new FinanceError("Data alokasi tidak valid.");
+      return { name, amount: Number(amount) };
+    });
     id = await createPeriod(user, {
+      allocations,
       date: text(form, "date"),
       amount: number(form, "amount"),
       accountId: number(form, "accountId"),
@@ -123,7 +154,7 @@ export async function createPeriodAction(_state: FormState, form: FormData): Pro
     return failure(error);
   }
   revalidatePath("/");
-  return { success: "Periode gaji dibuat.", nextPath: `/?view=periode&periode=${id}#rencana` };
+  return { success: "Periode gaji dibuat.", nextPath: `/?view=gaji-dan-alokasi&periode=${id}#rencana` };
 }
 
 export async function setTargetAction(_state: FormState, form: FormData): Promise<FormState> {
@@ -138,16 +169,27 @@ export async function deleteTemplateAction(_state: FormState, form: FormData): P
   return mutate((user) => deleteTemplate(user, number(form, "id")), "Alokasi dihapus dari template.");
 }
 
+export async function createAllocationAction(_state: FormState, form: FormData): Promise<FormState> {
+  return mutate((user) => createAllocation(user, number(form, "periodId"), text(form, "name"), number(form, "amount")), "Alokasi ditambahkan.");
+}
+
+export async function deleteAllocationAction(_state: FormState, form: FormData): Promise<FormState> {
+  return mutate((user) => deleteAllocation(user, number(form, "id")), "Alokasi dihapus.");
+}
+
 export async function updateAllocationAction(_state: FormState, form: FormData): Promise<FormState> {
-  return mutate((user) => updateAllocation(user, number(form, "id"), number(form, "amount")), "Rencana alokasi disimpan.");
+  return mutate((user) => updateAllocation(user, number(form, "id"), text(form, "name"), number(form, "amount")), "Rencana alokasi disimpan.");
 }
 
 export async function saveTransactionAction(_state: FormState, form: FormData): Promise<FormState> {
   const id = optionalNumber(form, "id");
+  const dateTime = text(form, "dateTime");
+  if (dateTime[10] !== "T") return { error: "Tanggal dan jam wajib diisi." };
   return mutate((user) => saveTransaction(user, {
     id: id ?? undefined,
     type: text(form, "type") as TransactionType,
-    date: text(form, "date"),
+    date: dateTime.slice(0, 10),
+    time: dateTime.slice(11),
     amount: number(form, "amount"),
     description: text(form, "description"),
     fromAccountId: optionalNumber(form, "fromAccountId"),

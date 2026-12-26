@@ -4,11 +4,24 @@ import { createContext, useActionState, useCallback, useContext, useEffect, useR
 import { useRouter } from "next/navigation";
 import type { ReactNode, SubmitEventHandler } from "react";
 import type { TransactionType } from "../lib/finance";
-import { createPeriodAction, createTemplateAction, deleteTemplateAction, deleteTransactionAction, saveTransactionAction, updateTemplateAction } from "./actions";
+import { createAllocationAction, createPeriodAction, createTemplateAction, deleteTemplateAction, deleteTransactionAction, saveTransactionAction, updateAllocationAction, updateTemplateAction } from "./actions";
 
 type FormState = { error?: string; success?: string; nextPath?: string };
 type FormAction = (state: FormState, data: FormData) => Promise<FormState>;
 type Toast = { id: number; message: string };
+
+export function AdminFeeFilter({ checked }: { checked: boolean }) {
+  const router = useRouter();
+  return <div className="checkbox">
+    <input id="show-admin" type="checkbox" checked={checked} onChange={event => {
+      const url = new URL(window.location.href);
+      if (event.currentTarget.checked) url.searchParams.set("admin", "1");
+      else url.searchParams.delete("admin");
+      router.replace(url.pathname + url.search, { scroll: false });
+    }} aria-labelledby="show-admin-label" />
+    <span id="show-admin-label">Tampilkan biaya admin?</span>
+  </div>;
+}
 
 const toastDuration = 5000;
 const SuccessToastContext = createContext<(message: string) => void>(() => {});
@@ -51,8 +64,9 @@ export function SuccessToastProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function ActionForm({ action, children, className, submit, buttonClass = "button", confirm, onSubmit }: {
+export function ActionForm({ action, children, className, submit, buttonClass = "button", confirm, onSubmit, closeDetailsOnSuccess }: {
   action: FormAction;
+  closeDetailsOnSuccess?: boolean;
   children: ReactNode;
   className?: string;
   submit: string | null;
@@ -62,14 +76,18 @@ export function ActionForm({ action, children, className, submit, buttonClass = 
 }) {
   const showSuccess = useContext(SuccessToastContext);
   const router = useRouter();
+  const formRef = useRef<HTMLFormElement>(null);
   const [state, dispatch, pending] = useActionState(async (previous: FormState, data: FormData) => {
     const result = await action(previous, data);
-    if (result.success) showSuccess(result.success);
+    if (result.success) {
+      if (closeDetailsOnSuccess) formRef.current?.closest("details")?.removeAttribute("open");
+      showSuccess(result.success);
+    }
     if (result.nextPath) router.push(result.nextPath);
     return result;
   }, {});
   return (
-    <form action={dispatch} className={className} onSubmit={(event) => {
+    <form ref={formRef} action={dispatch} className={className} onSubmit={(event) => {
       if (pending || (confirm && !window.confirm(confirm))) event.preventDefault();
       else onSubmit?.(event);
     }}>
@@ -100,7 +118,70 @@ function shortPeriodWarning(startDate: string, date: string) {
   };
 }
 
-export function SalaryPeriodForm({ defaultDate, latestStartDate, children }: {
+function groupRupiah(value: string) {
+  return value.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+}
+
+export function MoneyInput({ name, defaultValue, value, onValueChange, readOnly, min }: {
+  name: string;
+  defaultValue?: number;
+  value?: string;
+  onValueChange?: (amount: string) => void;
+  readOnly?: boolean;
+  min?: 0 | 1;
+}) {
+  const [local, setLocal] = useState(String(defaultValue ?? ""));
+  const raw = value ?? local;
+  const formatted = groupRupiah(raw);
+  return <>
+    <input type="text" inputMode={min === undefined ? "text" : "numeric"} required readOnly={readOnly}
+      value={formatted} maxLength={22} pattern={min === 1 ? "[1-9][0-9.]*" : min === 0 ? "[0-9.]+" : "-?[0-9.]+"}
+      title={min === 1 ? "Masukkan nominal minimal Rp1" : "Masukkan rupiah utuh"}
+      onChange={event => {
+        const input = event.currentTarget;
+        const cursor = input.selectionStart ?? input.value.length;
+        const before = input.value.slice(0, cursor).replaceAll(".", "");
+        let next = input.value.replaceAll(".", "");
+        if (!(min === undefined ? /^-?\d*$/ : /^\d*$/).test(next)) return;
+        let position = before.length;
+        // Saat pemisah terhapus, hapus digit di sebelahnya agar kursor tidak tersangkut.
+        if (next === raw && input.value.length < formatted.length) {
+          if ((event.nativeEvent as InputEvent).inputType === "deleteContentBackward") position--;
+          next = next.slice(0, position) + next.slice(position + 1);
+        }
+        const normalized = next.replace(/^(-?)0+(?=\d)/, "$1");
+        if (!Number.isSafeInteger(Number(normalized)) && normalized !== "-") return;
+        position = Math.max(0, position - (next.length - normalized.length));
+        input.value = groupRupiah(normalized);
+        let caret = 0;
+        while (position > 0 && caret < input.value.length) {
+          if (input.value[caret++] !== ".") position--;
+        }
+        input.setSelectionRange(caret, caret);
+        (onValueChange ?? setLocal)(normalized);
+      }} />
+    <input type="hidden" name={name} value={raw} />
+  </>;
+}
+
+export function TargetFields({ mode, value }: { mode: "amount" | "percent"; value: number }) {
+  const [unit, setUnit] = useState(mode);
+  return <>
+    <label>Satuan<select name="mode" value={unit} onChange={event => setUnit(event.target.value === "percent" ? "percent" : "amount")}>
+      <option value="amount">Rupiah</option><option value="percent">Persen dari gaji</option>
+    </select></label>
+    <label>Nilai target{unit === "amount"
+      ? <MoneyInput name="value" min={0} defaultValue={mode === unit ? value : undefined} />
+      : <input name="value" type="number" min={0} max={100} step="any" required defaultValue={mode === unit ? value : undefined} />}
+    </label>
+  </>;
+}
+
+type DraftAllocation = { id: number; name: string; amount: number };
+const rupiah = new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 });
+
+export function SalaryPeriodForm({ defaultDate, latestStartDate, initialAllocations, children }: {
+  initialAllocations: DraftAllocation[];
   defaultDate: string;
   latestStartDate?: string;
   children: ReactNode;
@@ -118,11 +199,24 @@ export function SalaryPeriodForm({ defaultDate, latestStartDate, children }: {
     else if (!currentConfirmation && dialog.open) dialog.close();
   }, [currentConfirmation]);
 
-  return (
+  const [allocations, setAllocations] = useState(initialAllocations);
+  const [editor, setEditor] = useState<number | "new" | null>(null);
+  const nextId = useRef(-1);
+  const total = allocations.reduce((sum, item) => sum + item.amount, 0);
+  function saveDraft(name: string, amount: number) {
+    if (editor === "new") {
+      setAllocations([...allocations, { id: nextId.current--, name, amount }]);
+    } else {
+      setAllocations(allocations.map(item => item.id === editor ? { ...item, name, amount } : item));
+    }
+    setEditor(null);
+  }
+
+  return <>
     <ActionForm action={createPeriodAction} submit="Mulai periode" className="form-grid" onSubmit={(event) => {
       const date = dateInput.current?.value ?? "";
       const warning = latestStartDate ? shortPeriodWarning(latestStartDate, date) : null;
-      if ((!latestStartDate || warning) && confirmedDate.current !== date) {
+      if (confirmedDate.current !== date) {
         event.preventDefault();
         setConfirmation({ date, latestStartDate, warning });
       } else {
@@ -131,14 +225,21 @@ export function SalaryPeriodForm({ defaultDate, latestStartDate, children }: {
     }}>
       <label>Tanggal gaji masuk (awal periode)<input ref={dateInput} name="date" type="date" defaultValue={defaultDate} onChange={() => setConfirmation(null)} required /></label>
       {children}
+      <input type="hidden" name="allocationCount" value={allocations.length} />
+      {allocations.map(({ id, name, amount }) => <div hidden key={id}>
+        <input type="hidden" name="allocationName" value={name} />
+        <input type="hidden" name="allocationAmount" value={amount} />
+      </div>)}
       <dialog ref={dialogRef} className="salary-period-dialog" role="alertdialog" aria-labelledby="salary-period-title" aria-describedby="salary-period-message" onCancel={() => setConfirmation(null)}>
         {currentConfirmation && <>
-          <h3 id="salary-period-title">{currentConfirmation.warning ? "Periode berjalan belum genap sebulan" : "Mulai periode pertama?"}</h3>
+          <h3 id="salary-period-title">{currentConfirmation.warning ? "Periode berjalan belum genap sebulan" : latestStartDate ? "Mulai periode baru?" : "Mulai periode pertama?"}</h3>
           <div id="salary-period-message" className="salary-period-message">
             {currentConfirmation.warning ? <>
               <p>Baru <strong>{currentConfirmation.warning.elapsedDays} hari</strong> sejak awal periode terakhir. Jika dilanjutkan, periode tersebut akan berakhir pada <strong>{currentConfirmation.warning.previousEnd}</strong>.</p>
               <p>Jika uang ini adalah bonus, catat sebagai <strong>Pemasukan</strong> di menu <strong>Transaksi</strong> agar periode berjalan tetap terbuka.</p>
-            </> : <p>Periode pertama akan dimulai pada <strong>{periodDateFormat.format(new Date(`${currentConfirmation.date}T00:00:00Z`))}</strong>. Gaji akan dicatat sebagai pemasukan di rekening yang dipilih.</p>}
+            </> : null}
+            <p>Periode dimulai pada <strong>{periodDateFormat.format(new Date(`${currentConfirmation.date}T00:00:00Z`))}</strong> dengan total alokasi <strong>{rupiah.format(total)}</strong>. Gaji akan dicatat sebagai pemasukan di rekening yang dipilih.</p>
+            {editor !== null && <p><strong>Perubahan yang belum disimpan tidak akan disertakan.</strong> Pilih Batal untuk kembali dan simpan perubahan alokasi terlebih dahulu.</p>}
           </div>
           <div className="salary-period-warning-actions">
             <button type="button" className="button secondary" autoFocus onClick={() => setConfirmation(null)}>Batal</button>
@@ -146,27 +247,69 @@ export function SalaryPeriodForm({ defaultDate, latestStartDate, children }: {
               confirmedDate.current = currentConfirmation.date;
               event.currentTarget.form?.requestSubmit();
               confirmedDate.current = null;
-            }}>{currentConfirmation.warning ? "Tetap mulai periode baru" : "Mulai periode pertama"}</button>
+            }}>{currentConfirmation.warning ? "Tetap mulai periode baru" : "Ya, mulai periode"}</button>
           </div>
         </>}
       </dialog>
     </ActionForm>
-  );
+    <section className="section-divider">
+      <div className="panel-heading">
+        <h2>Alokasi periode baru</h2>
+        <button className="button" type="button" disabled={editor === "new"} onClick={() => setEditor("new")}>Tambah</button>
+      </div>
+      <p className="hint">Daftar awal mengikuti {latestStartDate ? "periode berjalan" : "anggaran awal"}. Perubahan hanya disimpan untuk periode baru saat Anda memilih Mulai periode.</p>
+      {editor === "new" && <AllocationEditor saveDraft={saveDraft} close={() => setEditor(null)} />}
+      <div className="panel-toolbar"><span>Total rencana alokasi</span><strong>{rupiah.format(total)}</strong></div>
+      {!allocations.length && <p className="empty">Periode baru akan dimulai tanpa pos alokasi.</p>}
+      <div className="allocation-list">{allocations.map(item => (
+        <TemplateAllocationCard key={item.id} item={item} formattedAmount={rupiah.format(item.amount)} draft={{
+          editing: editor === item.id,
+          setEditing: open => setEditor(current => open ? item.id : current === item.id ? null : current),
+          save: saveDraft,
+          remove: () => {
+            if (!window.confirm(`Hapus alokasi "${item.name}" dari rencana periode baru?`)) return;
+            setAllocations(allocations.filter(entry => entry.id !== item.id));
+            setEditor(null);
+          },
+        }} />
+      ))}</div>
+    </section>
+  </>;
+}
+
+export function PeriodAllocationHeader({ periodId, isPast }: { periodId: number; isPast: boolean }) {
+  const [adding, setAdding] = useState(false);
+  return <>
+    <div className="panel-heading">
+      <h2>Alokasi gaji</h2>
+      <button type="button" className="button" aria-expanded={adding} disabled={adding} onClick={() => setAdding(true)}>Tambah alokasi baru</button>
+    </div>
+    {isPast && <p className="hint">Ini periode lama. Perubahan nama dan nominal hanya berlaku untuk periode ini.</p>}
+    {adding && <AllocationEditor periodId={periodId} close={() => setAdding(false)} />}
+  </>;
 }
 
 export function AddTemplateAllocation() {
   const [adding, setAdding] = useState(false);
 
   return adding
-    ? <TemplateAllocationEditor close={() => setAdding(false)} />
+    ? <AllocationEditor close={() => setAdding(false)} />
     : <button type="button" className="button" onClick={() => setAdding(true)}>Tambah alokasi</button>;
 }
 
-export function TemplateAllocationCard({ item, formattedAmount }: {
-  item: { id: number; name: string; amount: number };
+export function TemplateAllocationCard({ item, formattedAmount, draft }: {
+  item: DraftAllocation;
   formattedAmount: string;
+  draft?: {
+    editing: boolean;
+    setEditing: (open: boolean) => void;
+    save: (name: string, amount: number) => void;
+    remove: () => void;
+  };
 }) {
-  const [editing, setEditing] = useState(false);
+  const [localEditing, setLocalEditing] = useState(false);
+  const editing = draft?.editing ?? localEditing;
+  const setEditing = draft?.setEditing ?? setLocalEditing;
 
   return (
     <article className="allocation template-card">
@@ -174,28 +317,58 @@ export function TemplateAllocationCard({ item, formattedAmount }: {
         <h3>{item.name}</h3>
         <p className="template-amount">{formattedAmount}</p>
       </div>
-      <details name="template-allocations" className="inline-details" open={editing} onToggle={(event) => setEditing(event.currentTarget.open)}>
+      <details name="template-allocations" className="inline-details" open={editing} onToggle={event => {
+        if (editing !== event.currentTarget.open) setEditing(event.currentTarget.open);
+      }}>
         <summary>Ubah atau hapus alokasi</summary>
         {editing && <div className="allocation-edit-layout">
-          <TemplateAllocationEditor item={item} close={() => setEditing(false)} />
-          <ActionForm action={deleteTemplateAction} className="delete-form" submit="Hapus alokasi" buttonClass="button danger" confirm={`Hapus alokasi "${item.name}" dari anggaran awal? Alokasi pada periode yang sudah ada tidak berubah.`}>
-            <input type="hidden" name="id" value={item.id} />
-          </ActionForm>
+          <AllocationEditor item={item} saveDraft={draft?.save} close={() => setEditing(false)} />
+          {draft ? <button type="button" className="delete-form allocation-delete" onClick={draft.remove}>Hapus</button> :
+            <ActionForm action={deleteTemplateAction} className="delete-form" submit="Hapus alokasi" buttonClass="button danger" confirm={`Hapus alokasi "${item.name}" dari anggaran awal? Alokasi pada periode yang sudah ada tidak berubah.`}>
+              <input type="hidden" name="id" value={item.id} />
+            </ActionForm>}
         </div>}
       </details>
     </article>
   );
 }
 
-function TemplateAllocationEditor({ item, close }: {
-  item?: { id: number; name: string; amount: number };
+export function PeriodAllocationEditor({ item, periodId, children }: {
+  item: DraftAllocation;
+  periodId: number;
+  children: ReactNode;
+}) {
+  const [editing, setEditing] = useState(false);
+  return <details className="inline-details" name={`ubah-alokasi-${periodId}`} open={editing}
+    onToggle={event => setEditing(event.currentTarget.open)}>
+    <summary aria-label={`Ubah atau hapus alokasi ${item.name}`}>Ubah atau hapus alokasi</summary>
+    {editing && <div className="allocation-edit-layout">
+      <AllocationEditor item={item} periodId={periodId} close={() => setEditing(false)} />
+      {children}
+    </div>}
+  </details>;
+}
+
+function AllocationEditor({ item, periodId, close, saveDraft }: {
+  saveDraft?: (name: string, amount: number) => void;
+  periodId?: number;
+  item?: DraftAllocation;
   close: () => void;
 }) {
   const showSuccess = useContext(SuccessToastContext);
+  const editingAllocation = item !== undefined && (periodId !== undefined || saveDraft !== undefined);
   const [name, setName] = useState(item?.name ?? "");
   const [amount, setAmount] = useState(item ? String(item.amount) : "");
   const [state, dispatch, pending] = useActionState(async (previous: FormState, data: FormData) => {
-    const action = item ? updateTemplateAction : createTemplateAction;
+    if (saveDraft) {
+      if (!name.trim()) return { error: "Nama alokasi wajib diisi." };
+      if (!Number.isSafeInteger(Number(amount)) || Number(amount) < 0) return { error: "Nominal alokasi tidak valid." };
+      saveDraft(name.trim(), Number(amount));
+      return {};
+    }
+    const action = periodId !== undefined
+      ? (item ? updateAllocationAction : createAllocationAction)
+      : (item ? updateTemplateAction : createTemplateAction);
     const result = await action(previous, data);
     if (result.success) {
       showSuccess(result.success);
@@ -206,12 +379,13 @@ function TemplateAllocationEditor({ item, close }: {
 
   return (
     <form action={dispatch} className="allocation-form">
+      {periodId !== undefined && <input type="hidden" name="periodId" value={periodId} />}
       {item && <input type="hidden" name="id" value={item.id} />}
-      <label>Nama alokasi<input name="name" autoFocus required value={name} onChange={(event) => setName(event.target.value)} readOnly={pending} /></label>
-      <label>Nominal (Rp)<input name="amount" type="number" min={0} step={1} required value={amount} onChange={(event) => setAmount(event.target.value)} readOnly={pending} /></label>
+      <label>{editingAllocation ? "Nama" : "Nama alokasi"}<input name="name" autoFocus required maxLength={30} value={name} onChange={(event) => setName(event.target.value)} readOnly={pending} /></label>
+      <label>{editingAllocation ? "Nominal" : "Nominal (Rp)"}<MoneyInput name="amount" min={0} value={amount} onValueChange={setAmount} readOnly={pending} /></label>
       <div className="allocation-form-actions">
-        <button type="button" className="button secondary" disabled={pending} onClick={() => close()}>Batal</button>
-        <button type="submit" className="button" disabled={pending}>{pending ? "Menyimpan…" : "Simpan"}</button>
+        <button type="button" className="button secondary" disabled={pending} onClick={close}>Batal</button>
+        <button type="submit" className="button" disabled={pending}>{pending ? "Menyimpan…" : editingAllocation ? "Simpan perubahan" : "Simpan"}</button>
       </div>
       {state.error && <p className="notice error" role="alert">{state.error}</p>}
     </form>
@@ -222,6 +396,7 @@ type TransactionFields = {
   id?: number;
   type?: TransactionType;
   date: string;
+  time?: string | null;
   amount?: number;
   fromAccountId?: number | null;
   toAccountId?: number | null;
@@ -232,13 +407,27 @@ type TransactionFields = {
 
 type PeriodOptions = { startDate: string; endDate: string | null; allocations: { id: number; name: string }[] };
 
-export function TransactionForm({ initial, accounts, periods }: {
+type TransactionFormProps = {
   initial: TransactionFields;
   accounts: { id: number; name: string }[];
   periods: PeriodOptions[];
-}) {
+};
+
+export function TransactionForm(props: TransactionFormProps) {
+  const [revision, setRevision] = useState(0);
+  return <TransactionEditor key={revision} {...props} reset={() => setRevision(value => value + 1)} />;
+}
+
+const optionNames = new Intl.Collator("id-ID", { sensitivity: "base" });
+
+function byName(a: { name: string }, b: { name: string }) {
+  return optionNames.compare(a.name, b.name);
+}
+
+function TransactionEditor({ initial, accounts, periods, reset }: TransactionFormProps & { reset: () => void }) {
   const [type, setType] = useState<TransactionType>(initial.type ?? "OUT");
-  const [date, setDate] = useState(initial.date);
+  const [dateTime, setDateTime] = useState(`${initial.date}T${initial.time ?? "00:00"}`);
+  const date = dateTime.slice(0, 10);
   const [allocationId, setAllocationId] = useState(initial.allocationId?.toString() ?? "");
   const [amount, setAmount] = useState(initial.amount?.toString() ?? "");
   const [hasAdminFee, setHasAdminFee] = useState(initial.adminFeeAmount != null);
@@ -249,12 +438,19 @@ export function TransactionForm({ initial, accounts, periods }: {
   const period = periods.find((item) => date >= item.startDate && (!item.endDate || date <= item.endDate));
   const allocations = period?.allocations ?? [];
   const editing = initial.id !== undefined;
+  const formRef = useRef<HTMLFormElement>(null);
+  function closeEditor() {
+    formRef.current?.closest("details")?.removeAttribute("open");
+    reset();
+  }
   const showSuccess = useContext(SuccessToastContext);
   const [state, dispatch, pending] = useActionState(async (previous: FormState, form: FormData) => {
     const result = await saveTransactionAction(previous, form);
     if (result.success) {
       showSuccess(result.success);
-      if (!editing) {
+      if (editing) {
+        closeEditor();
+      } else {
         setAmount("");
         setDescription("");
         setHasAdminFee(false);
@@ -266,7 +462,7 @@ export function TransactionForm({ initial, accounts, periods }: {
 
   return (
     <>
-      <form action={dispatch} className="form-grid">
+      <form ref={formRef} id={editing ? `edit-transaction-${initial.id}` : undefined} action={dispatch} className={type === "OUT" ? "form-grid expense-form" : "form-grid"}>
         {editing && <input type="hidden" name="id" value={initial.id} />}
         <label>Jenis
           <select name="type" value={type} onChange={(event) => setType(event.target.value as TransactionType)}>
@@ -275,14 +471,14 @@ export function TransactionForm({ initial, accounts, periods }: {
             <option value="TRANSFER">Transfer</option>
           </select>
         </label>
-        <label>Tanggal
-          <input type="date" name="date" required value={date} onChange={(event) => {
-            const nextDate = event.target.value;
-            if (!period || nextDate < period.startDate || (period.endDate && nextDate > period.endDate)) setAllocationId("");
-            setDate(nextDate);
+        <label>Tanggal dan jam (WIB)
+          <input type="datetime-local" name="dateTime" required value={dateTime} onChange={(event) => {
+            const nextDate = event.target.value.slice(0, 10);
+            if (nextDate && (!period || nextDate < period.startDate || (period.endDate && nextDate > period.endDate))) setAllocationId("");
+            setDateTime(event.target.value);
           }} />
         </label>
-        <label>Nominal (Rp)<input name="amount" type="number" min={1} step={1} required value={amount} onChange={(event) => setAmount(event.target.value)} /></label>
+        <label>Nominal (Rp)<MoneyInput name="amount" min={1} value={amount} onValueChange={setAmount} /></label>
         <label>{type === "IN" ? "Sumber pemasukan" : "Catatan (opsional)"}
           <input name="description" required={type === "IN"} value={description} onChange={(event) => setDescription(event.target.value)} />
         </label>
@@ -293,7 +489,7 @@ export function TransactionForm({ initial, accounts, periods }: {
             if (type === "TRANSFER" && next === to) setTo("");
           }}>
             <option value="">Pilih rekening</option>
-            {accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
+            {[...accounts].sort(byName).map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
           </select>
         </label>}
         {type !== "OUT" && <label>Rekening tujuan
@@ -302,32 +498,35 @@ export function TransactionForm({ initial, accounts, periods }: {
             {accounts.filter((account) => type !== "TRANSFER" || String(account.id) !== from).map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
           </select>
         </label>}
-        {type === "OUT" && <label>Alokasi
+        {type === "OUT" && <label className="expense-allocation">Alokasi
           <select name="allocationId" disabled={!allocations.length} value={allocations.some((item) => String(item.id) === allocationId) ? allocationId : ""} onChange={(event) => setAllocationId(event.target.value)}>
             <option value="">Di luar alokasi</option>
-            {allocations.map((allocation) => <option key={allocation.id} value={allocation.id}>{allocation.name}</option>)}
+            {[...allocations].sort(byName).map((allocation) => <option key={allocation.id} value={allocation.id}>{allocation.name}</option>)}
           </select>
-          <span className="hint">{allocations.length ? "Pilihan alokasi mengikuti tanggal pengeluaran."
-            : !date ? "Isi tanggal pengeluaran untuk melihat alokasi."
-            : !periods.length ? "Belum ada periode gaji. Buat periode di menu Periode Gaji agar alokasi tersedia."
+          {!allocations.length && <span className="hint">{!date ? "Isi tanggal pengeluaran untuk melihat alokasi."
+            : !periods.length ? "Belum ada periode gaji. Buat periode di menu Gaji dan Alokasi agar alokasi tersedia."
             : !period ? "Tanggal ini tidak masuk periode gaji. Pilih tanggal dalam periode gaji untuk memakai alokasi."
-            : "Periode gaji ini belum memiliki alokasi."}</span>
+            : "Periode gaji ini belum memiliki alokasi."}</span>}
         </label>}
         {type === "TRANSFER" && <p className="hint full">Gunakan transfer antar-rekening sendiri.</p>}
-        <label className="checkbox full">
-          <input type="checkbox" name="hasAdminFee" checked={hasAdminFee} onChange={(event) => setHasAdminFee(event.target.checked)} />
+        <div className="checkbox full">
+          <input type="checkbox" name="hasAdminFee" aria-label="Ada biaya admin?" checked={hasAdminFee} onChange={(event) => setHasAdminFee(event.target.checked)} />
           Ada biaya admin?
-        </label>
+        </div>
         {hasAdminFee && <label>Nominal biaya admin (Rp)
-          <input name="adminFeeAmount" type="number" min={1} step={1} required value={adminFeeAmount} onChange={(event) => setAdminFeeAmount(event.target.value)} />
+          <MoneyInput name="adminFeeAmount" min={1} value={adminFeeAmount} onValueChange={setAdminFeeAmount} />
           <span className="hint">Dicatat sebagai pengeluaran terpisah dari rekening {type === "IN" ? "tujuan" : "asal"}.</span>
         </label>}
-        <div className="form-submit"><button className="button" disabled={pending}>{pending ? "Memproses…" : editing ? "Simpan perubahan" : "Tambah transaksi"}</button></div>
+        {!editing && <div className="form-submit"><button className="button" disabled={pending}>{pending ? "Memproses…" : "Tambah transaksi"}</button></div>}
         {!pending && state.error && <p className="notice error" role="alert">{state.error}</p>}
       </form>
-      {editing && <ActionForm action={deleteTransactionAction} className="delete-form" submit="Hapus transaksi" buttonClass="button danger" confirm={initial.adminFeeAmount != null ? "Hapus transaksi ini beserta biaya adminnya? Saldo yang tercatat akan dihitung ulang." : "Hapus transaksi ini? Saldo yang tercatat akan dihitung ulang."}>
-        <input type="hidden" name="id" value={initial.id} />
-      </ActionForm>}
+      {editing && <div className="transaction-actions">
+        <button type="button" className="button secondary" disabled={pending} onClick={closeEditor}>Batal</button>
+        <button type="submit" form={`edit-transaction-${initial.id}`} className="button" disabled={pending}>{pending ? "Memproses…" : "Simpan perubahan"}</button>
+        <ActionForm action={deleteTransactionAction} closeDetailsOnSuccess className="delete-form" submit="Hapus" buttonClass="button danger" confirm={initial.adminFeeAmount != null ? "Hapus transaksi ini beserta biaya adminnya? Saldo yang tercatat akan dihitung ulang." : "Hapus transaksi ini? Saldo yang tercatat akan dihitung ulang."}>
+          <input type="hidden" name="id" value={initial.id} />
+        </ActionForm>
+      </div>}
     </>
   );
 }
